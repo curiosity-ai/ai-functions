@@ -83,6 +83,14 @@ namespace AIFunctions.Generator
         {
             if (methodInfo == null) return;
 
+            // We must block here because IIncrementalGenerator is synchronous.
+            // Using Task.Run to offload to thread pool and avoid blocking the compiler thread unnecessarily (though arguably redundant).
+            // But mainly to allow using async/await inside.
+            Task.Run(async () => await GenerateAsync(context, methodInfo, optionsProvider)).GetAwaiter().GetResult();
+        }
+
+        private async Task GenerateAsync(SourceProductionContext context, MethodInfo methodInfo, AnalyzerConfigOptionsProvider optionsProvider)
+        {
             string projectDir = null;
             if (optionsProvider.GlobalOptions.TryGetValue("build_property.projectdir", out var dir))
             {
@@ -94,7 +102,7 @@ namespace AIFunctions.Generator
 
             if (!string.IsNullOrEmpty(projectDir))
             {
-                cachedCode = ReadCache(projectDir, cacheKey);
+                cachedCode = await ReadCacheAsync(projectDir, cacheKey);
             }
 
             string generatedBody = cachedCode;
@@ -119,11 +127,11 @@ namespace AIFunctions.Generator
                     }
                     else
                     {
-                        generatedBody = CallLLM(methodInfo, config);
+                        generatedBody = await CallLLMAsync(methodInfo, config);
 
                         if (!string.IsNullOrEmpty(projectDir) && !string.IsNullOrEmpty(generatedBody))
                         {
-                            WriteCache(projectDir, cacheKey, generatedBody);
+                            await WriteCacheAsync(projectDir, cacheKey, generatedBody);
                         }
                     }
                 }
@@ -150,22 +158,21 @@ namespace {methodInfo.Namespace}
             context.AddSource($"{methodInfo.ClassName}.{methodInfo.Name}.g.cs", SourceText.From(source, Encoding.UTF8));
         }
 
-        private string ReadCache(string projectDir, string cacheKey)
+        private async Task<string> ReadCacheAsync(string projectDir, string cacheKey)
         {
             try
             {
                 string cacheFile = Path.Combine(projectDir, ".ai_cache", "cache.json");
                 if (!File.Exists(cacheFile)) return null;
 
-                // Simple retry mechanism for reading
                 for (int i = 0; i < 3; i++)
                 {
                     try
                     {
-                        using (var stream = new FileStream(cacheFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        using (var stream = new FileStream(cacheFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, true))
                         using (var reader = new StreamReader(stream))
                         {
-                            var json = reader.ReadToEnd();
+                            var json = await reader.ReadToEndAsync();
                             var cache = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
                             if (cache != null && cache.TryGetValue(cacheKey, out var code))
                             {
@@ -176,7 +183,7 @@ namespace {methodInfo.Namespace}
                     }
                     catch (IOException)
                     {
-                        Thread.Sleep(50);
+                        await Task.Delay(50);
                     }
                 }
             }
@@ -184,7 +191,7 @@ namespace {methodInfo.Namespace}
             return null;
         }
 
-        private void WriteCache(string projectDir, string cacheKey, string code)
+        private async Task WriteCacheAsync(string projectDir, string cacheKey, string code)
         {
             try
             {
@@ -196,14 +203,14 @@ namespace {methodInfo.Namespace}
                 {
                     try
                     {
-                        using (var stream = new FileStream(cacheFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                        using (var stream = new FileStream(cacheFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 4096, true))
                         {
                             Dictionary<string, string> cache = new Dictionary<string, string>();
                             if (stream.Length > 0)
                             {
                                 using (var reader = new StreamReader(stream, Encoding.UTF8, false, 1024, true))
                                 {
-                                    var json = reader.ReadToEnd();
+                                    var json = await reader.ReadToEndAsync();
                                     if (!string.IsNullOrWhiteSpace(json))
                                     {
                                         cache = JsonConvert.DeserializeObject<Dictionary<string, string>>(json) ?? new Dictionary<string, string>();
@@ -217,57 +224,53 @@ namespace {methodInfo.Namespace}
                             stream.SetLength(0);
                             using (var writer = new StreamWriter(stream, Encoding.UTF8, 1024, true))
                             {
-                                writer.Write(JsonConvert.SerializeObject(cache, Formatting.Indented));
+                                await writer.WriteAsync(JsonConvert.SerializeObject(cache, Formatting.Indented));
                             }
                         }
                         return;
                     }
                     catch (IOException)
                     {
-                        Thread.Sleep(50);
+                        await Task.Delay(50);
                     }
                 }
             }
             catch { }
         }
 
-        private string CallLLM(MethodInfo info, AIConfig config)
+        private async Task<string> CallLLMAsync(MethodInfo info, AIConfig config)
         {
-            // Run sync
-            return Task.Run(async () =>
+            LLmProviders provider = LLmProviders.OpenAi;
+            if (Enum.TryParse<LLmProviders>(config.Provider, true, out var p))
             {
-                LLmProviders provider = LLmProviders.OpenAi;
-                if (Enum.TryParse<LLmProviders>(config.Provider, true, out var p))
-                {
-                    provider = p;
-                }
+                provider = p;
+            }
 
-                var api = new TornadoApi(provider, config.Key);
+            var api = new TornadoApi(provider, config.Key);
 
-                var chat = api.Chat.CreateConversation(config.Model);
+            var chat = api.Chat.CreateConversation(config.Model);
 
-                string systemPrompt = "You are an expert C# developer. You are writing the implementation of a partial method. Output ONLY the code inside the method body. No markdown, no class definition, no signature. Just the code.";
-                string userPrompt = $@"
+            string systemPrompt = "You are an expert C# developer. You are writing the implementation of a partial method. Output ONLY the code inside the method body. No markdown, no class definition, no signature. Just the code.";
+            string userPrompt = $@"
 Method Signature: {info.Modifiers} {info.ReturnType} {info.Name}({string.Join(", ", info.Parameters)})
 Requirements: {info.Prompt}
 
 Implement the method body.";
 
-                chat.AppendSystemMessage(systemPrompt);
-                chat.AppendUserInput(userPrompt);
+            chat.AppendSystemMessage(systemPrompt);
+            chat.AppendUserInput(userPrompt);
 
-                // Get string response directly
-                string code = await chat.GetResponse();
+            // Get string response directly
+            string code = await chat.GetResponse();
 
-                // Extract code from markdown block if present
-                var match = Regex.Match(code, @"```(?:csharp)?\s*(.*?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
-                if (match.Success)
-                {
-                    code = match.Groups[1].Value;
-                }
+            // Extract code from markdown block if present
+            var match = Regex.Match(code, @"```(?:csharp)?\s*(.*?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                code = match.Groups[1].Value;
+            }
 
-                return code.Trim();
-            }).GetAwaiter().GetResult();
+            return code.Trim();
         }
 
         private string ComputeHash(string input)
