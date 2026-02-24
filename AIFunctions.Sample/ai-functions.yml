@@ -1,0 +1,2 @@
+provider: OpenAi
+model: gpt-4-turbo
