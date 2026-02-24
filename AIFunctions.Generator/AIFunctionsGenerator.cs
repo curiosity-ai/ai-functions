@@ -103,14 +103,23 @@ namespace AIFunctions.Generator
             {
                 try
                 {
-                    var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-                    if (string.IsNullOrEmpty(apiKey))
+                    var config = new AIConfig();
+                    if (!string.IsNullOrEmpty(projectDir))
                     {
-                        generatedBody = "throw new System.NotImplementedException(\"OPENAI_API_KEY not found. Please set the environment variable.\");";
+                        config = ConfigLoader.Load(projectDir);
                     }
                     else
                     {
-                        generatedBody = CallLLM(methodInfo, apiKey);
+                        config.Key = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+                    }
+
+                    if (string.IsNullOrEmpty(config.Key))
+                    {
+                        generatedBody = "throw new System.NotImplementedException(\"API Key not found. Please set 'ai-functions.secrets.yml' or environment variable.\");";
+                    }
+                    else
+                    {
+                        generatedBody = CallLLM(methodInfo, config);
 
                         if (!string.IsNullOrEmpty(projectDir) && !string.IsNullOrEmpty(generatedBody))
                         {
@@ -222,15 +231,20 @@ namespace {methodInfo.Namespace}
             catch { }
         }
 
-        private string CallLLM(MethodInfo info, string apiKey)
+        private string CallLLM(MethodInfo info, AIConfig config)
         {
             // Run sync
             return Task.Run(async () =>
             {
-                var api = new TornadoApi(LLmProviders.OpenAi, apiKey);
+                LLmProviders provider = LLmProviders.OpenAi;
+                if (Enum.TryParse<LLmProviders>(config.Provider, true, out var p))
+                {
+                    provider = p;
+                }
 
-                // Using string model name for safety
-                var chat = api.Chat.CreateConversation("gpt-4-turbo");
+                var api = new TornadoApi(provider, config.Key);
+
+                var chat = api.Chat.CreateConversation(config.Model);
 
                 string systemPrompt = "You are an expert C# developer. You are writing the implementation of a partial method. Output ONLY the code inside the method body. No markdown, no class definition, no signature. Just the code.";
                 string userPrompt = $@"
