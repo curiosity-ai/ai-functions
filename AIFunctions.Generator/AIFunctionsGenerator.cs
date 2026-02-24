@@ -1,0 +1,282 @@
+#pragma warning disable RS1035 // Do not use banned APIs
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Text;
+using Newtonsoft.Json;
+using LlmTornado;
+using LlmTornado.Chat;
+using LlmTornado.Code;
+using LlmTornado.Models;
+
+namespace AIFunctions.Generator
+{
+    [Generator]
+    public class AIFunctionsGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var methods = context.SyntaxProvider
+                .CreateSyntaxProvider(
+                    predicate: (s, _) => IsCandidate(s),
+                    transform: (ctx, _) => GetMethodInfo(ctx))
+                .Where(m => m != null);
+
+            var combined = methods.Combine(context.AnalyzerConfigOptionsProvider);
+
+            context.RegisterSourceOutput(combined, (spc, source) => Execute(spc, source.Left, source.Right));
+        }
+
+        private bool IsCandidate(SyntaxNode node)
+        {
+            return node is MethodDeclarationSyntax m && m.AttributeLists.Count > 0;
+        }
+
+        private MethodInfo? GetMethodInfo(GeneratorSyntaxContext context)
+        {
+            var methodDeclaration = (MethodDeclarationSyntax)context.Node;
+            var symbol = context.SemanticModel.GetDeclaredSymbol(methodDeclaration) as IMethodSymbol;
+
+            if (symbol == null) return null;
+
+            var attribute = symbol.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.Name == "AIAttribute" ||
+                                     a.AttributeClass?.Name == "AI");
+
+            if (attribute == null) return null;
+
+            string prompt = "";
+            if (attribute.ConstructorArguments.Length > 0)
+            {
+                prompt = attribute.ConstructorArguments[0].Value?.ToString() ?? "";
+            }
+
+            var signature = symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+            return new MethodInfo
+            {
+                Name = symbol.Name,
+                Namespace = symbol.ContainingNamespace.ToDisplayString(),
+                ClassName = symbol.ContainingType.Name,
+                ReturnType = symbol.ReturnType.ToDisplayString(),
+                Parameters = symbol.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}").ToList(),
+                Prompt = prompt,
+                Signature = signature,
+                IsStatic = symbol.IsStatic,
+                Modifiers = methodDeclaration.Modifiers.ToString(),
+                FullSignature = symbol.ToDisplayString()
+            };
+        }
+
+        private void Execute(SourceProductionContext context, MethodInfo? methodInfo, AnalyzerConfigOptionsProvider optionsProvider)
+        {
+            if (methodInfo == null) return;
+
+            string projectDir = null;
+            if (optionsProvider.GlobalOptions.TryGetValue("build_property.projectdir", out var dir))
+            {
+                projectDir = dir;
+            }
+
+            string cacheKey = ComputeHash(methodInfo.Signature + "|" + methodInfo.Prompt);
+            string cachedCode = null;
+
+            if (!string.IsNullOrEmpty(projectDir))
+            {
+                cachedCode = ReadCache(projectDir, cacheKey);
+            }
+
+            string generatedBody = cachedCode;
+
+            if (generatedBody == null)
+            {
+                try
+                {
+                    var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+                    if (string.IsNullOrEmpty(apiKey))
+                    {
+                        generatedBody = "throw new System.NotImplementedException(\"OPENAI_API_KEY not found. Please set the environment variable.\");";
+                    }
+                    else
+                    {
+                        generatedBody = CallLLM(methodInfo, apiKey);
+
+                        if (!string.IsNullOrEmpty(projectDir) && !string.IsNullOrEmpty(generatedBody))
+                        {
+                            WriteCache(projectDir, cacheKey, generatedBody);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                     generatedBody = $"throw new System.Exception(\"AI Generation Failed: {ex.Message.Replace("\"", "\\\"").Replace("\n", " ")}\");";
+                }
+            }
+
+            var source = $@"
+using System;
+
+namespace {methodInfo.Namespace}
+{{
+    partial class {methodInfo.ClassName}
+    {{
+        {methodInfo.Modifiers} {methodInfo.ReturnType} {methodInfo.Name}({string.Join(", ", methodInfo.Parameters)})
+        {{
+            {generatedBody}
+        }}
+    }}
+}}
+";
+            context.AddSource($"{methodInfo.ClassName}.{methodInfo.Name}.g.cs", SourceText.From(source, Encoding.UTF8));
+        }
+
+        private string ReadCache(string projectDir, string cacheKey)
+        {
+            try
+            {
+                string cacheFile = Path.Combine(projectDir, ".ai_cache", "cache.json");
+                if (!File.Exists(cacheFile)) return null;
+
+                // Simple retry mechanism for reading
+                for (int i = 0; i < 3; i++)
+                {
+                    try
+                    {
+                        using (var stream = new FileStream(cacheFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        using (var reader = new StreamReader(stream))
+                        {
+                            var json = reader.ReadToEnd();
+                            var cache = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
+                            if (cache != null && cache.TryGetValue(cacheKey, out var code))
+                            {
+                                return code;
+                            }
+                            return null;
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private void WriteCache(string projectDir, string cacheKey, string code)
+        {
+            try
+            {
+                string cacheDir = Path.Combine(projectDir, ".ai_cache");
+                if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir);
+                string cacheFile = Path.Combine(cacheDir, "cache.json");
+
+                for (int i = 0; i < 5; i++)
+                {
+                    try
+                    {
+                        using (var stream = new FileStream(cacheFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                        {
+                            Dictionary<string, string> cache = new Dictionary<string, string>();
+                            if (stream.Length > 0)
+                            {
+                                using (var reader = new StreamReader(stream, Encoding.UTF8, false, 1024, true))
+                                {
+                                    var json = reader.ReadToEnd();
+                                    if (!string.IsNullOrWhiteSpace(json))
+                                    {
+                                        cache = JsonConvert.DeserializeObject<Dictionary<string, string>>(json) ?? new Dictionary<string, string>();
+                                    }
+                                }
+                            }
+
+                            cache[cacheKey] = code;
+
+                            stream.Seek(0, SeekOrigin.Begin);
+                            stream.SetLength(0);
+                            using (var writer = new StreamWriter(stream, Encoding.UTF8, 1024, true))
+                            {
+                                writer.Write(JsonConvert.SerializeObject(cache, Formatting.Indented));
+                            }
+                        }
+                        return;
+                    }
+                    catch (IOException)
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private string CallLLM(MethodInfo info, string apiKey)
+        {
+            // Run sync
+            return Task.Run(async () =>
+            {
+                var api = new TornadoApi(LLmProviders.OpenAi, apiKey);
+
+                // Using string model name for safety
+                var chat = api.Chat.CreateConversation("gpt-4-turbo");
+
+                string systemPrompt = "You are an expert C# developer. You are writing the implementation of a partial method. Output ONLY the code inside the method body. No markdown, no class definition, no signature. Just the code.";
+                string userPrompt = $@"
+Method Signature: {info.Modifiers} {info.ReturnType} {info.Name}({string.Join(", ", info.Parameters)})
+Requirements: {info.Prompt}
+
+Implement the method body.";
+
+                chat.AppendSystemMessage(systemPrompt);
+                chat.AppendUserInput(userPrompt);
+
+                // Get string response directly
+                string code = await chat.GetResponse();
+
+                // Extract code from markdown block if present
+                var match = Regex.Match(code, @"```(?:csharp)?\s*(.*?)\s*```", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    code = match.Groups[1].Value;
+                }
+
+                return code.Trim();
+            }).GetAwaiter().GetResult();
+        }
+
+        private string ComputeHash(string input)
+        {
+            using (var md5 = MD5.Create())
+            {
+                var bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(input));
+                return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        private class MethodInfo
+        {
+            public string Name;
+            public string Namespace;
+            public string ClassName;
+            public string ReturnType;
+            public List<string> Parameters;
+            public string Prompt;
+            public string Signature;
+            public bool IsStatic;
+            public string Modifiers;
+            public string FullSignature;
+        }
+    }
+}
